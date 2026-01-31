@@ -1,0 +1,7 @@
+requests
+python-dotenv
+typer
+python-dateutil
+mlx-whisper
+mlx-lm
+mlx-vlm

@@ -1,0 +1,4 @@
+.env
+debug_*
+test_*
+evolution_collection.json
