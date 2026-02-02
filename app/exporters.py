@@ -1,5 +1,6 @@
 import os
 from typing import List, OrderedDict
+from datetime import datetime
 
 def save_text(content: str, filepath: str):
     """Salva string em arquivo."""
@@ -48,8 +49,17 @@ def extract_metadata(lines: List[str]):
     
     intervalo_str = ""
     if datas:
-        start = datas[0].split("T")[0]
-        end = datas[-1].split("T")[0]
-        intervalo_str = f"{start} a {end}"
+        # Datas estão em formato ISO8601 (YYYY-MM-DD...)
+        try:
+            start_iso = datas[0].split("T")[0]
+            end_iso = datas[-1].split("T")[0]
+            
+            d1 = datetime.strptime(start_iso, "%Y-%m-%d")
+            d2 = datetime.strptime(end_iso, "%Y-%m-%d")
+            
+            intervalo_str = f"{d1.strftime('%d/%m/%Y')} a {d2.strftime('%d/%m/%Y')}"
+        except Exception:
+            # Fallback caso falte algum dado
+            intervalo_str = f"{datas[0]} a {datas[-1]}"
         
     return participantes_str, intervalo_str

@@ -221,21 +221,42 @@ def export(
         msg_type = msg.get("messageType") or msg.get("type")
         conteudo = ""
         
-        # Text
+        # Text & Links
         if msg_type in ("conversation", "extendedTextMessage", "text", "chat"):
             # Tenta pegar de vários lugares
+            m = msg.get("message", {})
+            
+            # Prioridade 1: Texto direto
             conteudo = (
-                msg.get("message", {}).get("conversation") or 
-                msg.get("message", {}).get("extendedTextMessage", {}).get("text") or
+                m.get("conversation") or 
+                m.get("extendedTextMessage", {}).get("text") or
                 msg.get("text") or 
-                msg.get("body") or 
-                ""
+                msg.get("body")
             )
-            if not conteudo:
-                # Fallback genérico para estrutura msg.message
-                m = msg.get("message", {})
-                if "conversation" in m: conteudo = m["conversation"]
-                elif "extendedTextMessage" in m: conteudo = m["extendedTextMessage"].get("text", "")
+            
+            # Prioridade 2: Metadados de Link (Youtube etc)
+            if not conteudo or msg_type == "extendedTextMessage":
+                ext = m.get("extendedTextMessage", {})
+                matched = ext.get("matchedText")
+                url = ext.get("canonicalUrl")
+                title = ext.get("title")
+                desc = ext.get("description")
+                
+                parts = []
+                if conteudo: parts.append(conteudo)
+                if matched and matched not in (conteudo or ""): parts.append(f"Link: {matched}")
+                if url and url not in (conteudo or "") and url != matched: parts.append(f"URL: {url}")
+                if title: parts.append(f"Título: {title}")
+                
+                if parts:
+                    conteudo = " | ".join(parts)
+
+        # Protocol Messages (History Sync, Revoke, etc)
+        elif msg_type == "protocolMessage":
+            proto = msg.get("message", {}).get("protocolMessage", {})
+            ptype = proto.get("type")
+            # Mapeamento básico de tipos comuns se possível, ou usa o raw
+            conteudo = f"[Protocolo: {ptype}]"
 
         # Image
         elif msg_type in ("imageMessage", "stickerMessage", "image"):
@@ -255,7 +276,7 @@ def export(
                         conteudo = f"[Imagem Descrita: {desc}]"
                         os.unlink(temp_path)
                     except Exception as e:
-                        conteudo = f"[Erro ao processar imagem: {str(e)}]"
+                        conteudo = f"[Erro ao processar imagem]" # Detalhe no terminal via stderr
                 else:
                     conteudo = "[Falha ao baixar imagem]"
             else:
@@ -282,7 +303,7 @@ def export(
                         conteudo = f"[Áudio Transcrito: {transc}]"
                         os.unlink(temp_path)
                     except Exception as e:
-                        conteudo = f"[Erro ao processar áudio: {str(e)}]"
+                        conteudo = f"[Erro ao processar áudio]"
                 else:
                     conteudo = "[Falha ao baixar áudio]"
             else:
@@ -320,23 +341,55 @@ def minutes(
 
     typer.echo("Lendo mensagens...")
     lines = load_lines(input_file)
-    content_str = "\n".join(lines)
     
-    participantes, intervalo = extract_metadata(lines)
+    # --- Resolução de Nomes ---
+    typer.echo("Buscando contatos para resolução de nomes...")
+    chats = fetch_chats()
+    name_map = {}
+    for c in chats:
+        jid = c.get("id") or c.get("remoteJid")
+        if jid:
+            user_id = jid.split("@")[0]
+            name = c.get("name") or c.get("pushName") or c.get("subject")
+            if name:
+                name_map[user_id] = name
+    
+    cleaned_lines = []
+    for line in lines:
+        # Formato esperado: DATE SENDER: CONTENT
+        parts = line.split(" ", 2)
+        if len(parts) >= 3:
+            date_part = parts[0]
+            sender_part = parts[1]
+            content_part = parts[2]
+            
+            sender_clean = sender_part.replace(":", "")
+            
+            # Substituição "Você"
+            if sender_clean == "Você":
+                new_sender = "Autor (Filipe Lopes)"
+            # Substituição por Mapa (se for número)
+            elif sender_clean in name_map:
+                new_sender = name_map[sender_clean]
+            else:
+                new_sender = sender_clean
+                
+            cleaned_lines.append(f"{date_part} {new_sender}: {content_part}")
+        else:
+            cleaned_lines.append(line)
+            
+    content_str = "\n".join(cleaned_lines)
+    participantes, intervalo = extract_metadata(cleaned_lines)
     
     typer.echo(f"Gerando ata para {len(lines)} mensagens...")
-    typer.echo(f"Participantes: {participantes}")
+    typer.echo(f"Participantes identificados: {participantes}")
     typer.echo(f"Intervalo: {intervalo}")
 
     # Monta o prompt final
-    # Injeta contexto explícito
-    contexto = (
-        f"Intervalo: {intervalo}\n"
-        f"Participantes: {participantes}\n"
-        f"Conteúdo:\n{content_str}"
+    final_prompt = GENERATE_MINUTES.format(
+        content=content_str,
+        intervalo=intervalo
     )
-    
-    final_prompt = GENERATE_MINUTES.format(content=contexto)
     
     ata = generate_text(final_prompt)
     
@@ -362,7 +415,12 @@ def summary(
     
     typer.echo("Gerando resumo com emojis...")
     
-    final_prompt = GENERATE_WHATSAPP_SUMMARY.format(content=content_str)
+    participantes, intervalo = extract_metadata(lines)
+    
+    final_prompt = GENERATE_WHATSAPP_SUMMARY.format(
+        content=content_str,
+        intervalo=intervalo
+    )
     
     resumo = generate_text(final_prompt, max_tokens=512)
     

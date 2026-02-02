@@ -36,11 +36,21 @@ def fetch_messages(start_date: str, end_date: str, limit: int = 2000) -> List[Di
         print(f"Erro ao buscar mensagens: {exc}")
         return []
 
-    mensagens = api_data.get("messages", [])
-    if not mensagens:
-        # Tenta verificar se o formato de resposta mudou (ex: array direto)
-        if isinstance(api_data, list):
-            mensagens = api_data
+    # O campo 'messages' pode vir como uma lista direta ou um objeto paginado
+    # Estrutura paginada observada: {'messages': {'total': 1, 'records': [...]}}
+    raw_messages = api_data.get("messages", [])
+    mensagens = []
+
+    if isinstance(raw_messages, dict):
+        # Se for dict, tenta pegar 'records' (paginação) ou 'data'
+        mensagens = raw_messages.get("records") or raw_messages.get("data") or []
+    elif isinstance(raw_messages, list):
+        # Se já for lista, usa direto
+        mensagens = raw_messages
+    
+    # Fallback: se não encontrou nada em 'messages', verifica se o root já é lista
+    if not mensagens and isinstance(api_data, list):
+        mensagens = api_data
     
     filtered_msgs = []
     

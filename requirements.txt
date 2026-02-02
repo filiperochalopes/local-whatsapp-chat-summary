@@ -5,3 +5,5 @@ python-dateutil
 mlx-whisper
 mlx-lm
 mlx-vlm
+transformers<5
+torchvision

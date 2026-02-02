@@ -10,9 +10,11 @@ except ImportError:
 
 try:
     from mlx_lm import load, generate
+    from mlx_lm.sample_utils import make_sampler
 except ImportError:
     load = None
     generate = None
+    make_sampler = None
 
 from app.constants import WHISPER_MODEL, LLM_MODEL_IMAGE, LLM_MODEL_TEXT
 
@@ -40,8 +42,9 @@ def describe_image(image_path: str) -> str:
     # Prompt fixo para descrição
     prompt = "Descreva esta imagem e o texto nela contido em português."
     
+    # Updated command to avoid deprecation warning
     cmd = [
-        sys.executable, "-m", "mlx_vlm.generate",
+        sys.executable, "-m", "mlx_vlm", "generate",
         "--model", LLM_MODEL_IMAGE,
         "--max-tokens", "200",
         "--temperature", "0.0",
@@ -50,13 +53,69 @@ def describe_image(image_path: str) -> str:
     ]
     
     try:
-        # Capture output
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        return result.stdout.strip()
-    except subprocess.CalledProcessError as e:
-        return f"[Erro na descrição da imagem: {e.stderr}]"
+        # Capture both stdout and stderr
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        
+        # Check return code first
+        if result.returncode != 0:
+            err_output = result.stderr
+            if "TypeError: argument of type 'NoneType' is not iterable" in err_output:
+                print(f"  [Aviso] Falha interna na biblioteca transformers/mlx-vlm. (Erro conhecido)", file=sys.stderr)
+                return "[Erro interno de biblioteca na descrição]"
+            elif "processor does not have 'chat_template'" in err_output:
+                print(f"  [Aviso] Incompatibilidade de versão do processador.", file=sys.stderr)
+                return "[Erro de versão de biblioteca]"
+            else:
+                print(err_output, file=sys.stderr)
+                return "[Erro ao descrever imagem]"
+        
+        # Clean Output Parsing
+        raw_output = result.stdout
+        
+        # 1. Try to extract content between assistant tag and stats separator
+        # Pattern: <|im_start|>assistant (content) ==========
+        import re
+        # Regex for content after assistant header and before the stats separator
+        match = re.search(r"<\|im_start\|>assistant\s*(.*?)\s*==========", raw_output, re.DOTALL)
+        
+        if match:
+            clean_text = match.group(1).strip()
+            # Remove optional warning lines that might sneak in (like mx.metal...)
+            lines = clean_text.split('\n')
+            clean_lines = [l for l in lines if "mx.metal" not in l and "deprecated" not in l.lower()]
+            return "\n".join(clean_lines).strip()
+            
+        # 2. Fallback: Split by separator "=========="
+        # Structure: [Header/Logs] ========== [Files/Prompt/Content] ========== [Stats]
+        parts = raw_output.split("==========")
+        if len(parts) >= 3:
+            # The content block is usually the one before the stats (last block is stats)
+            content_block = parts[-2]
+            
+            # Remove "Files: ..." and "Prompt: ..." header info from this block
+            # This block often starts with:
+            # Files: ['...']
+            # Prompt: ... <|im_start|>assistant
+            
+            # We try to split by the assistant tag again within this block
+            if "<|im_start|>assistant" in content_block:
+                clean_text = content_block.split("<|im_start|>assistant")[-1].strip()
+            else:
+                # Last resort: just take the block but try to strip common prefixes
+                clean_text = content_block.strip()
+                # Remove lines starting with "Files:" or "Prompt:"
+                lines = clean_text.split('\n')
+                clean_lines = [l for l in lines if not l.startswith("Files:") and not l.startswith("Prompt:")]
+                clean_text = "\n".join(clean_lines).strip()
+                
+            return clean_text
+
+        # 3. If parsing fails, return raw but stripped of obvious junk
+        return raw_output.replace("Calling `python -m mlx_vlm.generate ...` directly is deprecated.", "").strip()
+
     except Exception as e:
-        return f"[Erro ao executar mlx_vlm: {str(e)}]"
+        print(f"Erro ao executar mlx_vlm: {e}", file=sys.stderr)
+        return "[Erro na execução do modelo]"
 
 def generate_text(prompt: str, max_tokens: int = 1024, temperature: float = 0.3) -> str:
     """
@@ -77,12 +136,18 @@ def generate_text(prompt: str, max_tokens: int = 1024, temperature: float = 0.3)
             chat_prompt = prompt
             
         print("Gerando resposta...")
+        
+        # Cria sampler explicitamente para compatibilidade com versões recentes do mlx-lm
+        sampler = None
+        if make_sampler:
+            sampler = make_sampler(temp=temperature)
+
         response = generate(
             model,
             tokenizer,
             prompt=chat_prompt,
             max_tokens=max_tokens,
-            temperature=temperature,
+            sampler=sampler,
             verbose=False
         )
         return response
