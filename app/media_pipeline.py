@@ -153,3 +153,15 @@ def generate_text(prompt: str, max_tokens: int = 1024, temperature: float = 0.3)
         return response
     except Exception as e:
         return f"[Erro na geração de texto: {str(e)}]"
+
+def strip_think_blocks(text: str) -> str:
+    """
+    Remove blocos <think>...</think> e variantes incompletas.
+    """
+    if not text:
+        return text
+    import re
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    if "<think>" in cleaned.lower():
+        cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()

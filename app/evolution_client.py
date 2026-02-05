@@ -128,12 +128,16 @@ def fetch_chats() -> List[Dict[str, Any]]:
     except Exception as exc:
         print(f"Erro ao buscar chats: {exc}")
 
-    # 2. Busca Grupos especificamente
+    # 2. Busca Grupos especificamente (tenta GET com/sem params e POST, por compatibilidade)
     url_groups = f"{EVOLUTION_BASE_URL}/group/fetchAllGroups/{EVOLUTION_INSTANCE}"
     print("Buscando lista de grupos...")
     try:
-        # fetchAllGroups costuma ser GET
-        resp_g = requests.get(url_groups, headers=headers, timeout=30)
+        resp_g = requests.get(url_groups, headers=headers, params={"getParticipants": "false"}, timeout=30)
+        if resp_g.status_code == 400:
+            resp_g = requests.get(url_groups, headers=headers, timeout=30)
+        if resp_g.status_code == 400:
+            resp_g = requests.post(url_groups, headers=headers, json={}, timeout=30)
+
         if resp_g.status_code == 200:
             groups = resp_g.json()
             # Normaliza estrutura de grupo para parecer chat
@@ -149,8 +153,125 @@ def fetch_chats() -> List[Dict[str, Any]]:
                     all_chats.append(g)
         else:
             print(f"Aviso: fetchAllGroups retornou {resp_g.status_code}")
-            
     except Exception as exc:
         print(f"Erro ao buscar grupos: {exc}")
 
     return all_chats
+
+def fetch_contacts() -> List[Dict[str, Any]]:
+    """
+    Busca contatos da instância (agenda).
+    """
+    if not all([EVOLUTION_BASE_URL, EVOLUTION_TOKEN, EVOLUTION_INSTANCE]):
+        raise ValueError("Variáveis de ambiente da Evolution API incompletas.")
+
+    headers = {"apikey": EVOLUTION_TOKEN, "Content-Type": "application/json"}
+    url = f"{EVOLUTION_BASE_URL}/chat/findContacts/{EVOLUTION_INSTANCE}"
+    print("Buscando lista de contatos...")
+    try:
+        resp = requests.post(url, headers=headers, json={}, timeout=30)
+        if resp.status_code == 200:
+            data = resp.json()
+            # Pode vir como lista direta ou objeto com chave 'contacts'
+            if isinstance(data, list):
+                return data
+            return data.get("contacts", []) or data.get("data", []) or []
+        print(f"Aviso: findContacts retornou {resp.status_code}")
+    except Exception as exc:
+        print(f"Erro ao buscar contatos: {exc}")
+    return []
+
+def find_contact(remote_jid: str) -> Optional[Dict[str, Any]]:
+    """
+    Busca um contato específico usando filtro (útil para resolver LIDs).
+    """
+    if not all([EVOLUTION_BASE_URL, EVOLUTION_TOKEN, EVOLUTION_INSTANCE]):
+        raise ValueError("Variáveis de ambiente da Evolution API incompletas.")
+
+    headers = {"apikey": EVOLUTION_TOKEN, "Content-Type": "application/json"}
+    url = f"{EVOLUTION_BASE_URL}/chat/findContacts/{EVOLUTION_INSTANCE}"
+    
+    payload = {"where": {"id": remote_jid}}
+    
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=30)
+        if resp.status_code == 200:
+            data = resp.json()
+            # A API retorna uma lista de contatos que batem com o filtro
+            contacts = []
+            if isinstance(data, list):
+                contacts = data
+            else:
+                contacts = data.get("contacts", []) or data.get("data", []) or []
+            
+            if contacts:
+                return contacts[0]
+            
+        elif resp.status_code != 404:
+            # 404 apenas significa não encontrado, outros erros valem logar
+            print(f"Aviso: find_contact({remote_jid}) retornou {resp.status_code}")
+            
+    except Exception as exc:
+        print(f"Erro ao buscar contato específico: {exc}")
+    return None
+
+def fetch_group_participants(group_jid: str) -> List[Dict[str, Any]]:
+    """
+    Busca participantes de um grupo.
+    """
+    if not all([EVOLUTION_BASE_URL, EVOLUTION_TOKEN, EVOLUTION_INSTANCE]):
+        raise ValueError("Variáveis de ambiente da Evolution API incompletas.")
+
+    headers = {"apikey": EVOLUTION_TOKEN, "Content-Type": "application/json"}
+    url = f"{EVOLUTION_BASE_URL}/group/participants/{EVOLUTION_INSTANCE}"
+    try:
+        resp = requests.get(url, headers=headers, params={"groupJid": group_jid}, timeout=30)
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, list):
+                return data
+            return data.get("participants", []) or data.get("data", []) or []
+        print(f"Aviso: participants retornou {resp.status_code}")
+    except Exception as exc:
+        print(f"Erro ao buscar participantes: {exc}")
+    return []
+
+def fetch_profile(number_or_jid: str) -> Optional[Dict[str, Any]]:
+    """
+    Busca perfil de um número/JID específico.
+    """
+    if not all([EVOLUTION_BASE_URL, EVOLUTION_TOKEN, EVOLUTION_INSTANCE]):
+        raise ValueError("Variáveis de ambiente da Evolution API incompletas.")
+
+    # Garante formato JID se for apenas números
+    target = number_or_jid
+    if target.isdigit():
+        target = f"{target}@s.whatsapp.net"
+
+    headers = {"apikey": EVOLUTION_TOKEN, "Content-Type": "application/json"}
+    url = f"{EVOLUTION_BASE_URL}/chat/fetchProfile/{EVOLUTION_INSTANCE}"
+    payload = {"number": target}
+    
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=30)
+        if resp.status_code == 200:
+            return resp.json()
+        
+        # Tratamento específico para número/ID inexistente (retorna 400 + exists:false)
+        if resp.status_code == 400:
+            try:
+                err_data = resp.json()
+                # Verifica se a resposta indica que o número não existe
+                # Estrutura típica: {"response": {"message": [{"exists": false, ...}]}}
+                resp_obj = err_data.get("response", {})
+                msgs = resp_obj.get("message", [])
+                if isinstance(msgs, list) and msgs:
+                    if msgs[0].get("exists") is False:
+                        return None # Silencioso, apenas não achou
+            except:
+                pass # Se falhar ao parsear, cai no log abaixo
+
+        print(f"Aviso: fetchProfile retornou {resp.status_code}")
+    except Exception as exc:
+        print(f"Erro ao buscar perfil: {exc}")
+    return None

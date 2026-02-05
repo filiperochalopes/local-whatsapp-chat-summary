@@ -4,6 +4,8 @@ DESCRIBE_IMAGE = "Descreva esta imagem e o texto nela contido em português."
 
 GENERATE_MINUTES = """Você receberá o conteúdo de uma reunião. Crie uma ATA EXAUSTIVA e bem estruturada em Markdown, seguindo RIGOROSAMENTE as instruções abaixo.
 
+Não inclua blocos de raciocínio, nem tags como <think>.
+
 ### 1. Título
 O título deve seguir exatamente este formato:
 `Ata - Decisões e manifestações - {intervalo} - [Uma frase curta resumindo a decisão/discussão mais importante]`
@@ -34,6 +36,8 @@ Organize o conteúdo nas seguintes seções:
 {content}"""
 
 GENERATE_WHATSAPP_SUMMARY = """Crie um resumo das mensagens de uma reunião do WhatsApp para o período de {intervalo}.
+
+Não inclua blocos de raciocínio, nem tags como <think>.
 
 O título do resumo deve ser exatamente: *Resumo das pautas – {intervalo}*
 

@@ -1,5 +1,6 @@
 import os
-from typing import List, OrderedDict
+from typing import List
+from collections import OrderedDict
 from datetime import datetime
 
 def save_text(content: str, filepath: str):
@@ -32,16 +33,15 @@ def extract_metadata(lines: List[str]):
     for line in lines:
         # Formato esperado: ISO8601 Sender: Content
         # Ex: 2025-01-01T10:00:00 Felipe: Olá
-        parts = line.split(" ", 2)
-        if len(parts) >= 2:
+        parts = line.split(" ", 1)
+        if len(parts) == 2:
             date_str = parts[0]
             datas.append(date_str)
-            
-            # Tenta extrair sender
-            # parts[1] deve ser "Sender:"
-            sender_part = parts[1]
-            if sender_part.endswith(":"):
-                sender = sender_part[:-1]
+
+            rest = parts[1]
+            sender_part, sep, _ = rest.partition(":")
+            if sep:
+                sender = sender_part.strip()
                 participantes[sender] = None
     
     participantes_list = list(participantes.keys())

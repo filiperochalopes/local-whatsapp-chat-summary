@@ -7,10 +7,19 @@ from datetime import datetime
 
 from app.constants import (
     MESSAGES_START, MESSAGES_END, MESSAGES_FILE, ATA_FILE, SUMMARY_FILE,
-    EVOLUTION_INSTANCE, EVOLUTION_TOKEN, EVOLUTION_BASE_URL
+    EVOLUTION_INSTANCE, EVOLUTION_TOKEN, EVOLUTION_BASE_URL, CHAT_JID,
+    LLM_MAX_TOKENS_MINUTES, LLM_MAX_TOKENS_SUMMARY
 )
-from app.evolution_client import fetch_messages, fetch_media_base64, fetch_chats
-from app.media_pipeline import transcribe_audio, describe_image, generate_text
+from app.evolution_client import (
+    fetch_messages,
+    fetch_media_base64,
+    fetch_chats,
+    fetch_contacts,
+    fetch_group_participants,
+    fetch_profile,
+    find_contact,
+)
+from app.media_pipeline import transcribe_audio, describe_image, generate_text, strip_think_blocks
 from app.exporters import save_text, load_lines, extract_metadata
 from app.prompts_ptbr import GENERATE_MINUTES, GENERATE_WHATSAPP_SUMMARY
 from app.env_utils import update_env_file
@@ -183,16 +192,89 @@ def export(
     """
     Busca mensagens, converte mídias e exporta para TXT.
     """
-    if not start or not end:
-        typer.echo("Erro: Defina MESSAGES_START e MESSAGES_END no .env ou passe via argumentos.")
-        raise typer.Exit(code=1)
-
     typer.echo(f"Buscando mensagens de {start} a {end}...")
     msgs = fetch_messages(start, end, limit)
     
     if not msgs:
         typer.echo("Nenhuma mensagem encontrada no período.")
         return
+
+    name_map = {}
+    profile_cache = {}
+    # --- Resolução de Nomes ---
+    def iter_user_ids(raw: str):
+        if not raw:
+            return []
+        base = raw.split("@")[0]
+        ids = [base]
+        if ":" in base:
+            prefix = base.split(":")[0]
+            if prefix and prefix not in ids:
+                ids.append(prefix)
+        return ids
+
+    def add_name_from_raw(raw: str, name: str):
+        if not raw or not name:
+            return
+        for user_id in iter_user_ids(raw):
+            if user_id and user_id not in name_map:
+                name_map[user_id] = name
+
+    typer.echo("Buscando contatos para resolução de nomes...")
+    contacts = fetch_contacts()
+    for c in contacts:
+        jid = c.get("id") or c.get("remoteJid") or c.get("jid")
+        name = c.get("name") or c.get("pushName") or c.get("notify") or c.get("displayName")
+        if jid:
+            add_name_from_raw(jid, name)
+        lid = c.get("lid")
+        if lid:
+            add_name_from_raw(str(lid), name)
+
+    # Fallback: chats e grupos
+    chats = fetch_chats()
+    for c in chats:
+        jid = c.get("id") or c.get("remoteJid")
+        name = c.get("name") or c.get("pushName") or c.get("subject")
+        if jid:
+            add_name_from_raw(jid, name)
+
+    if "@g.us" in CHAT_JID:
+        typer.echo("Buscando participantes do grupo...")
+        participants = fetch_group_participants(CHAT_JID)
+        for p in participants:
+            pid = p.get("id") or p.get("jid") or p.get("participant")
+            pname = p.get("name") or p.get("pushName") or p.get("notify")
+            if pid:
+                add_name_from_raw(pid, pname)
+
+    def fetch_profile_name(raw: str):
+        if not raw:
+            return None
+        if raw in profile_cache:
+            return profile_cache[raw]
+        # Tenta com o raw completo (se tiver domínio) e com o número puro
+        candidates = [raw]
+        if "@" in raw:
+            candidates.append(raw.split("@")[0])
+        else:
+            candidates.append(f"{raw}@s.whatsapp.net")
+        for candidate in candidates:
+            prof = fetch_profile(candidate)
+            if isinstance(prof, dict):
+                prof_name = (
+                    prof.get("name")
+                    or prof.get("pushName")
+                    or prof.get("notify")
+                    or prof.get("displayName")
+                    or prof.get("verifiedName")
+                    or prof.get("businessName")
+                )
+                if prof_name:
+                    profile_cache[raw] = prof_name
+                    return prof_name
+        profile_cache[raw] = None
+        return None
 
     linhas = []
     typer.echo(f"Processando {len(msgs)} mensagens...")
@@ -211,28 +293,75 @@ def export(
         except:
             dt_iso = "UNKNOWN_DATE"
 
-        # Sender
-        sender = msg.get("pushName") or msg.get("from") or msg.get("participant") or "Unknown"
-        # Limpa o sender se for numero (remove server)
-        if "@" in sender:
-            sender = sender.split("@")[0]
+        # --- Identificação do Remetente ---
+        key = msg.get("key", {})
+        from_me = key.get("fromMe")
+        push_name = msg.get("pushName")
+        
+        # Tenta extrair o ID do remetente de vários campos
+        raw_sender = key.get("participantAlt") or key.get("participant") or msg.get("participant") or key.get("remoteJid") or ""
+        sender_id = raw_sender.split("@")[0] if "@" in raw_sender else raw_sender
+        
+        # Heurística: se o ID extraído é de um grupo (contém '-') e o pushName parece um número,
+        # o pushName é provavelmente o remetente real (comportamento observado em alguns dumps)
+        if "-" in sender_id and push_name and push_name.isdigit():
+            sender_id = push_name
+            push_name = None # Limpa para não repetir no parênteses se não resolver nome
+
+        if from_me:
+            sender_display = "Você"
+        else:
+            # Prioridade de Nome: 1. Agenda (name_map) | 2. Apelido (push_name)
+            contact_name = None
+            raw_candidates = [
+                key.get("participantAlt"),
+                key.get("participant"),
+                msg.get("participant"),
+                key.get("remoteJid"),
+            ]
+            for raw in raw_candidates:
+                if not raw:
+                    continue
+                for cid in iter_user_ids(raw):
+                    if cid in name_map:
+                        contact_name = name_map[cid]
+                        break
+                if contact_name:
+                    break
+
+            # Último fallback: tenta resolver usando o sender_id direto
+            if not contact_name and sender_id in name_map:
+                contact_name = name_map.get(sender_id)
+
+            if contact_name:
+                sender_display = contact_name
+            elif push_name and push_name not in ("Você", sender_id):
+                sender_display = push_name
+            else:
+                prof_name = fetch_profile_name(raw_sender)
+                sender_display = prof_name or sender_id
 
         # Content Logic
         msg_type = msg.get("messageType") or msg.get("type")
         conteudo = ""
         
+        # Helper interno para extrair texto de estrutura de mensagem
+        def extract_text(m_obj):
+            return (
+                m_obj.get("conversation") or 
+                m_obj.get("extendedTextMessage", {}).get("text") or
+                m_obj.get("text") or 
+                m_obj.get("body") or
+                ""
+            )
+
         # Text & Links
         if msg_type in ("conversation", "extendedTextMessage", "text", "chat"):
             # Tenta pegar de vários lugares
             m = msg.get("message", {})
             
             # Prioridade 1: Texto direto
-            conteudo = (
-                m.get("conversation") or 
-                m.get("extendedTextMessage", {}).get("text") or
-                msg.get("text") or 
-                msg.get("body")
-            )
+            conteudo = extract_text(m)
             
             # Prioridade 2: Metadados de Link (Youtube etc)
             if not conteudo or msg_type == "extendedTextMessage":
@@ -240,7 +369,6 @@ def export(
                 matched = ext.get("matchedText")
                 url = ext.get("canonicalUrl")
                 title = ext.get("title")
-                desc = ext.get("description")
                 
                 parts = []
                 if conteudo: parts.append(conteudo)
@@ -255,11 +383,48 @@ def export(
         elif msg_type == "protocolMessage":
             proto = msg.get("message", {}).get("protocolMessage", {})
             ptype = proto.get("type")
-            # Mapeamento básico de tipos comuns se possível, ou usa o raw
-            conteudo = f"[Protocolo: {ptype}]"
+            
+            # Tipo 14 = EDIT_MESSAGE
+            if ptype == 14: 
+                edited = proto.get("editedMessage")
+                if edited:
+                    # Recursivamente extrai o texto da mensagem editada
+                    new_text = extract_text(edited)
+                    if new_text:
+                        conteudo = new_text
+                    elif "imageMessage" in edited:
+                        img = edited.get("imageMessage", {})
+                        thumb_b64 = img.get("jpegThumbnail")
+                        caption = img.get("caption") if isinstance(img, dict) else None
+                        if thumb_b64:
+                            try:
+                                raw = base64.b64decode(thumb_b64) if isinstance(thumb_b64, str) else thumb_b64
+                                with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp:
+                                    tmp.write(raw)
+                                    temp_path = tmp.name
+                                desc = describe_image(temp_path)
+                                if caption:
+                                    conteudo = f"{caption} | [Imagem Descrita: {desc}]"
+                                else:
+                                    conteudo = f"[Imagem Descrita: {desc}]"
+                                os.unlink(temp_path)
+                            except Exception:
+                                conteudo = caption or "[Imagem]"
+                        else:
+                            conteudo = caption or "[Imagem]"
+                    else:
+                        conteudo = "[Conteúdo não disponível]"
+                else:
+                    conteudo = "[Conteúdo não disponível]"
+            else:
+                # Mapeamento básico de tipos comuns se possível, ou usa o raw
+                conteudo = f"[Protocolo: {ptype}]"
 
         # Image
         elif msg_type in ("imageMessage", "stickerMessage", "image"):
+            m = msg.get("message", {})
+            img_obj = m.get("imageMessage", {}) if isinstance(m, dict) else {}
+            caption = img_obj.get("caption") if isinstance(img_obj, dict) else None
             mid = msg.get("key", {}).get("id") or msg.get("id")
             if mid:
                 print(f"[{i+1}/{len(msgs)}] Baixando imagem {mid}...")
@@ -273,14 +438,17 @@ def export(
                         
                         print(f"  > Descrevendo imagem...")
                         desc = describe_image(temp_path)
-                        conteudo = f"[Imagem Descrita: {desc}]"
+                        if caption:
+                            conteudo = f"{caption} | [Imagem Descrita: {desc}]"
+                        else:
+                            conteudo = f"[Imagem Descrita: {desc}]"
                         os.unlink(temp_path)
                     except Exception as e:
-                        conteudo = f"[Erro ao processar imagem]" # Detalhe no terminal via stderr
+                        conteudo = caption or "[Erro ao processar imagem]" # Detalhe no terminal via stderr
                 else:
-                    conteudo = "[Falha ao baixar imagem]"
+                    conteudo = caption or "[Falha ao baixar imagem]"
             else:
-                conteudo = "[Imagem sem ID]"
+                conteudo = caption or "[Imagem sem ID]"
 
         # Audio
         elif msg_type in ("audioMessage", "voiceMessage", "ptt", "audio"):
@@ -315,7 +483,7 @@ def export(
 
         # Limpeza básica
         conteudo = str(conteudo).replace("\n", " ")
-        linha = f"{dt_iso} {sender}: {conteudo}"
+        linha = f"{dt_iso} {sender_display}: {conteudo}"
         linhas.append(linha)
 
     # Garante diretório
@@ -345,7 +513,10 @@ def minutes(
     # --- Resolução de Nomes ---
     typer.echo("Buscando contatos para resolução de nomes...")
     chats = fetch_chats()
+    contacts = fetch_contacts()
     name_map = {}
+    
+    # 1. Mapeia Chats (Conversas ativas)
     for c in chats:
         jid = c.get("id") or c.get("remoteJid")
         if jid:
@@ -353,17 +524,130 @@ def minutes(
             name = c.get("name") or c.get("pushName") or c.get("subject")
             if name:
                 name_map[user_id] = name
-    
+
+    # 2. Mapeia Contatos (Agenda)
+    for c in contacts:
+        jid = c.get("id") or c.get("remoteJid") or c.get("jid")
+        number = c.get("number") or c.get("phone") or c.get("id")
+        lid = c.get("lid")
+        name = c.get("name") or c.get("pushName") or c.get("shortName") or c.get("notify")
+        if name:
+            if jid:
+                name_map[jid.split("@")[0]] = name
+            if number:
+                name_map[str(number)] = name
+            if lid:
+                name_map[str(lid).split("@")[0]] = name
+
+    # 3. Se for grupo, busca participantes
+    if "@g.us" in CHAT_JID:
+        typer.echo("Buscando participantes do grupo...")
+        participants = fetch_group_participants(CHAT_JID)
+        for p in participants:
+            pid = p.get("id") or p.get("jid") or p.get("participant")
+            if pid:
+                # Tenta pegar o nome mais "humano" possível
+                pname = p.get("name") or p.get("notify") or p.get("pushName")
+                if pname:
+                    user_id = pid.split("@")[0]
+                    # Só sobrescreve se ainda não tiver mapeado (Agenda tem prioridade)
+                    if user_id not in name_map:
+                        name_map[user_id] = pname
+
+    # 4. Varredura prévia nas linhas para encontrar números não resolvidos
+    missing_senders = set()
+    for line in lines:
+        parts = line.split(" ", 1)
+        if len(parts) == 2:
+            rest = parts[1]
+            sender_part, sep, _ = rest.partition(":")
+            if sep:
+                sender_clean = sender_part.strip()
+                # Se for digitos (provável ID/LID) e não estiver no mapa, nem for "Você"
+                if sender_clean.isdigit() and sender_clean not in name_map and sender_clean != "Você":
+                    missing_senders.add(sender_clean)
+
+    # 5. Tenta resolver via find_contact (para LIDs) ou fetch_profile
+    if missing_senders:
+        typer.echo(f"Tentando resolver {len(missing_senders)} nomes desconhecidos...")
+        for ms in missing_senders:
+            resolved_name = None
+            
+            # Estratégia A: find_contact com sufixo @lid
+            if len(ms) > 13: 
+                lid_full = f"{ms}@lid"
+                lid_contact = find_contact(lid_full)
+                if lid_contact:
+                    # Tenta extrair nome do contato retornado
+                    resolved_name = (
+                        lid_contact.get("name") or 
+                        lid_contact.get("pushName") or 
+                        lid_contact.get("notify")
+                    )
+                    
+                    if not resolved_name:
+                        real_jid = lid_contact.get("id") or lid_contact.get("remoteJid")
+                        if real_jid:
+                            real_user_id = real_jid.split("@")[0]
+                            if real_user_id in name_map:
+                                resolved_name = name_map[real_user_id]
+                            elif not resolved_name:
+                                resolved_name = real_user_id
+            
+                # Estratégia B: fetch_profile com sufixo @lid (para obter WUID/Telefone Real)
+                if not resolved_name:
+                    lid_prof = fetch_profile(lid_full)
+                    if isinstance(lid_prof, dict):
+                        # Pega o JID real (WUID)
+                        real_jid = lid_prof.get("wuid") # Ex: 5575...@s.whatsapp.net
+                        if real_jid:
+                            real_user_id = real_jid.split("@")[0]
+                            # 1. Verifica se esse número real tem nome na agenda
+                            if real_user_id in name_map:
+                                resolved_name = name_map[real_user_id]
+                            
+                            # 2. Se não estiver na agenda, tenta buscar o perfil do número real
+                            if not resolved_name:
+                                real_prof = fetch_profile(real_user_id)
+                                if isinstance(real_prof, dict):
+                                    resolved_name = (
+                                        real_prof.get("name") or 
+                                        real_prof.get("pushName") or 
+                                        real_prof.get("notify")
+                                    )
+                            
+                            # 3. Fallback para o próprio número (melhor que LID)
+                            if not resolved_name:
+                                resolved_name = real_user_id
+
+            # Estratégia C: fetch_profile padrão (tenta achar nome público)
+            if not resolved_name:
+                prof = fetch_profile(ms)
+                if isinstance(prof, dict):
+                    resolved_name = (
+                        prof.get("name")
+                        or prof.get("pushName")
+                        or prof.get("notify")
+                        or prof.get("displayName")
+                        or prof.get("verifiedName")
+                    )
+
+            if resolved_name:
+                name_map[ms] = resolved_name
+
     cleaned_lines = []
     for line in lines:
         # Formato esperado: DATE SENDER: CONTENT
-        parts = line.split(" ", 2)
-        if len(parts) >= 3:
+        parts = line.split(" ", 1)
+        if len(parts) == 2:
             date_part = parts[0]
-            sender_part = parts[1]
-            content_part = parts[2]
-            
-            sender_clean = sender_part.replace(":", "")
+            rest = parts[1]
+            sender_part, sep, content_part = rest.partition(":")
+            if not sep:
+                cleaned_lines.append(line)
+                continue
+
+            sender_clean = sender_part.strip()
             
             # Substituição "Você"
             if sender_clean == "Você":
@@ -374,7 +658,7 @@ def minutes(
             else:
                 new_sender = sender_clean
                 
-            cleaned_lines.append(f"{date_part} {new_sender}: {content_part}")
+            cleaned_lines.append(f"{date_part} {new_sender}: {content_part.strip()}")
         else:
             cleaned_lines.append(line)
             
@@ -391,7 +675,8 @@ def minutes(
         intervalo=intervalo
     )
     
-    ata = generate_text(final_prompt)
+    ata = generate_text(final_prompt, max_tokens=LLM_MAX_TOKENS_MINUTES)
+    ata = strip_think_blocks(ata)
     
     save_text(ata, output_file)
     typer.echo(f"Ata salva em {output_file}")
@@ -422,7 +707,8 @@ def summary(
         intervalo=intervalo
     )
     
-    resumo = generate_text(final_prompt, max_tokens=512)
+    resumo = generate_text(final_prompt, max_tokens=LLM_MAX_TOKENS_SUMMARY)
+    resumo = strip_think_blocks(resumo)
     
     save_text(resumo, output_file)
     typer.echo(f"Resumo salvo em {output_file}")
