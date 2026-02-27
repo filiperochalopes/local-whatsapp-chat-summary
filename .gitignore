@@ -3,5 +3,7 @@ debug_*
 test_*
 evolution_collection.json
 data/
+assets/*
+!assets/.keep
 __pycache__/
 .DS_Store

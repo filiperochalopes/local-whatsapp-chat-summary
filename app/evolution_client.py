@@ -177,40 +177,122 @@ def fetch_messages(start_date: str, end_date: str, limit: int = 2000) -> List[Di
     
     return filtered_msgs
 
-def fetch_media_base64(message_id: str, convert_to_mp4: bool = False) -> Optional[Dict[str, Any]]:
+def _sanitize_message_key(message_id: str, message_key: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    key = {}
+    if isinstance(message_key, dict):
+        for field in ("id", "remoteJid", "fromMe", "participant", "participantAlt"):
+            value = message_key.get(field)
+            if value is not None and value != "":
+                key[field] = value
+
+    if "id" not in key:
+        key["id"] = message_id
+    return key
+
+def _json_safe(value: Any) -> Any:
+    """
+    Converte estrutura Python para algo serializável em JSON.
+    """
+    try:
+        json.dumps(value, ensure_ascii=False)
+        return value
+    except TypeError:
+        return json.loads(json.dumps(value, ensure_ascii=False, default=str))
+
+def _sanitize_message_obj(message_obj: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """
+    Remove campos internos locais (ex.: _dt) e garante JSON-safe.
+    """
+    if not isinstance(message_obj, dict):
+        return None
+    cleaned = {k: v for k, v in message_obj.items() if not str(k).startswith("_")}
+    return _json_safe(cleaned)
+
+def _response_preview(data: Any, max_chars: int = 300) -> str:
+    if isinstance(data, dict):
+        slim = dict(data)
+        if "base64" in slim:
+            slim["base64"] = f"<base64:{len(str(slim.get('base64') or ''))} chars>"
+        text = json.dumps(slim, ensure_ascii=False, default=str)
+    elif isinstance(data, list):
+        text = json.dumps(data[:3], ensure_ascii=False, default=str)
+    else:
+        text = str(data)
+    return text[:max_chars]
+
+def fetch_media_base64(
+    message_id: str,
+    convert_to_mp4: bool = False,
+    message_key: Optional[Dict[str, Any]] = None,
+    message_obj: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
     """
     Recupera o conteúdo de uma mídia em base64 via Evolution API.
     """
     url = f"{EVOLUTION_BASE_URL}/chat/getBase64FromMediaMessage/{EVOLUTION_INSTANCE}"
-    payload = {
-        "message": {"key": {"id": message_id}},
-        "convertToMp4": convert_to_mp4,
-    }
     headers = {"Content-Type": "application/json", "apikey": EVOLUTION_TOKEN}
+    safe_key = _sanitize_message_key(message_id, message_key)
+    safe_message_obj = _sanitize_message_obj(message_obj)
+
+    payload_candidates = [
+        ("message.key.id", {"message": {"key": {"id": message_id}}, "convertToMp4": convert_to_mp4}),
+        ("message.key.full", {"message": {"key": safe_key}, "convertToMp4": convert_to_mp4}),
+    ]
+    if isinstance(safe_message_obj, dict):
+        payload_candidates.append(
+            ("message.full", {"message": safe_message_obj, "convertToMp4": convert_to_mp4})
+        )
+    else:
+        payload_candidates.append(
+            ("key.full", {"key": safe_key, "convertToMp4": convert_to_mp4})
+        )
+    payload_candidates = payload_candidates[:3]
     
+    attempts = []
+    last_status = None
+    last_response = None
+
     try:
-        response = requests.post(url, headers=headers, json=payload, timeout=60)
-        try:
-            data = response.json()
-        except Exception:
-            data = {"raw_response": response.text[:500]}
+        for variant_name, payload in payload_candidates:
+            safe_payload = _json_safe(payload)
+            response = requests.post(url, headers=headers, json=safe_payload, timeout=60)
+            last_status = response.status_code
+            try:
+                data = response.json()
+            except Exception:
+                data = {"raw_response": response.text[:500]}
 
-        if response.status_code >= 400:
-            err_payload = {
-                "status_code": response.status_code,
-                "error": "Erro ao recuperar mídia",
-                "response": data,
-            }
-            print(f"Erro ao recuperar mídia {message_id}: HTTP {response.status_code}")
-            return err_payload
+            attempts.append(
+                {
+                    "variant": variant_name,
+                    "status_code": response.status_code,
+                    "response_preview": _response_preview(data),
+                }
+            )
+            last_response = data
 
-        if isinstance(data, dict):
-            return data  # espera campos 'base64' e 'mimetype'
+            if response.status_code >= 400:
+                continue
 
-        return {"response": data}
+            if isinstance(data, dict) and data.get("base64"):
+                data["_payload_variant"] = variant_name
+                data["_attempts"] = attempts
+                return data
+
+        err_payload = {
+            "status_code": last_status,
+            "error": "Erro ao recuperar mídia",
+            "response": last_response,
+            "attempts": attempts,
+        }
+        print(
+            f"Erro ao recuperar mídia {message_id}: "
+            f"HTTP {last_status} (tentativas: {len(attempts)})"
+        )
+        return err_payload
     except Exception as exc:
         print(f"Erro ao recuperar mídia {message_id}: {exc}")
-        return {"error": str(exc)}
+        return {"error": str(exc), "attempts": attempts}
 
 def fetch_chats() -> List[Dict[str, Any]]:
     """

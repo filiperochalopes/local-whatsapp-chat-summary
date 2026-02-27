@@ -13,6 +13,7 @@ project/
 │   ├── evolution_client.py # Cliente da API Evolution
 │   ├── media_pipeline.py   # Processamento MLX (Whisper, VLM, LLM)
 │   └── ...
+├── assets/              # Fallback local para mídias expiradas (opcional)
 └── data/                # Arquivos gerados (messages.txt, ata.md, etc)
 ```
 
@@ -39,6 +40,7 @@ project/
 
 3. Configure o ambiente:
    Edite o arquivo `.env` com suas credenciais da Evolution API e datas desejadas.
+   Para OCR de PDFs (`documentMessage`), configure também `MISTRAL_API_KEY`.
 
 ## Uso
 
@@ -62,13 +64,26 @@ python -m app.main set-time
 ```
 
 ### 2. Exportar Mensagens
-Busca mensagens, transcreve áudios e descreve imagens.
+Busca mensagens, transcreve áudios, descreve imagens e extrai texto de PDFs (Mistral OCR).
 ```bash
 python -m app.main export
 # Ou com opções
 python -m app.main export --start 2025-01-01 --end 2025-01-07 --limit 1000
 ```
 `--limit` define o tamanho do lote por requisição na API (paginação), não um teto global.
+
+Se a mídia estiver expirada na Evolution API (link mmg expirado), o export tenta fallback local em `assets/` pelo ID da mensagem:
+```text
+assets/3EB075519BBFD00B86C135.pdf
+assets/3EB0D9FEB1836A82B187E4.pdf
+assets/ACCC398DA97ACC0B2C2E6A6D04ECA44C.mp3
+```
+Extensões comuns:
+- imagem: `.jpg`, `.jpeg`, `.png`, `.webp`
+- áudio: `.ogg`, `.mp3`, `.wav`, `.m4a`
+- documento: `.pdf`, `.docx`, `.doc`, `.txt`
+
+No fetch remoto, são feitas até 3 tentativas antes de usar fallback local.
 
 ### 2. Gerar Ata
 Lê o arquivo exportado e gera uma ata em Markdown.
@@ -85,5 +100,6 @@ python -m app.main summary
 ## Personalização
 
 - **Modelos**: Altere os modelos MLX no arquivo `.env` (WHISPER_MODEL, LLM_MODEL_TEXT, etc).
+- **OCR de documentos**: configure `MISTRAL_API_KEY`, `MISTRAL_OCR_MODEL` e `MISTRAL_OCR_MAX_CHARS` no `.env`.
 - **Descrição de imagem truncada**: aumente `LLM_MAX_TOKENS_IMAGE_DESCRIPTION` no `.env`.
 - **Prompts**: Edite `app/prompts_ptbr.py` para ajustar o estilo dos resumos.

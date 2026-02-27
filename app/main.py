@@ -3,13 +3,15 @@ import typer
 import base64
 import tempfile
 import json
+import mimetypes
 from typing import Optional
 from datetime import datetime
+from pathlib import Path
 
 from app.constants import (
     MESSAGES_START, MESSAGES_END, MESSAGES_FILE, ATA_FILE, SUMMARY_FILE,
     EVOLUTION_INSTANCE, EVOLUTION_TOKEN, EVOLUTION_BASE_URL, CHAT_JID,
-    LLM_MAX_TOKENS_MINUTES, LLM_MAX_TOKENS_SUMMARY
+    LLM_MAX_TOKENS_MINUTES, LLM_MAX_TOKENS_SUMMARY, ASSETS_DIR
 )
 from app.evolution_client import (
     fetch_messages,
@@ -20,7 +22,13 @@ from app.evolution_client import (
     fetch_profile,
     find_contact,
 )
-from app.media_pipeline import transcribe_audio, describe_image, generate_text, strip_think_blocks
+from app.media_pipeline import (
+    transcribe_audio,
+    describe_image,
+    generate_text,
+    strip_think_blocks,
+    extract_pdf_text_with_mistral,
+)
 from app.exporters import save_text, load_lines, extract_metadata
 from app.prompts_ptbr import GENERATE_MINUTES, GENERATE_WHATSAPP_SUMMARY
 from app.env_utils import update_env_file
@@ -199,6 +207,8 @@ def export(
     if not msgs:
         typer.echo("Nenhuma mensagem encontrada no período.")
         return
+
+    os.makedirs(ASSETS_DIR, exist_ok=True)
 
     name_map = {}
     profile_cache = {}
@@ -413,6 +423,22 @@ def export(
             if not parts and isinstance(response, str) and response.strip():
                 parts.append(response.strip())
 
+            attempts = media_info.get("attempts")
+            if isinstance(attempts, list) and attempts:
+                fmt = []
+                for att in attempts[:3]:
+                    if not isinstance(att, dict):
+                        continue
+                    variant = att.get("variant") or "?"
+                    st = att.get("status_code")
+                    pv = att.get("response_preview")
+                    if pv:
+                        fmt.append(f"{variant}:{st}({pv})")
+                    else:
+                        fmt.append(f"{variant}:{st}")
+                if fmt:
+                    parts.append("tentativas=" + " ; ".join(fmt))
+
             if not parts:
                 return None
             return " | ".join(parts)
@@ -431,6 +457,62 @@ def export(
             if "ogg" in mimetype or "opus" in mimetype:
                 return ".ogg"
             return ".ogg"
+
+        def infer_document_suffix(file_name, mime_type):
+            name = str(file_name or "").strip()
+            mime = str(mime_type or "").lower()
+            if "." in name:
+                ext = os.path.splitext(name)[1]
+                if ext:
+                    return ext
+            if "pdf" in mime:
+                return ".pdf"
+            if "word" in mime or "docx" in mime:
+                return ".docx"
+            if "msword" in mime or mime.endswith("/doc"):
+                return ".doc"
+            if "text/plain" in mime:
+                return ".txt"
+            return ".bin"
+
+        def find_asset_file_for_message(message_id: str, media_kind: str) -> Optional[str]:
+            if not message_id:
+                return None
+
+            assets_path = Path(ASSETS_DIR)
+            if not assets_path.exists() or not assets_path.is_dir():
+                return None
+
+            matches = [p for p in assets_path.glob(f"{message_id}.*") if p.is_file()]
+            if not matches:
+                return None
+
+            priority = {
+                "image": [".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"],
+                "audio": [".ogg", ".opus", ".mp3", ".wav", ".m4a", ".aac", ".flac"],
+                "document": [".pdf", ".docx", ".doc", ".txt", ".rtf", ".odt"],
+            }.get(media_kind, [])
+
+            if priority:
+                by_ext = {}
+                for p in matches:
+                    by_ext[p.suffix.lower()] = p
+                for ext in priority:
+                    if ext in by_ext:
+                        return str(by_ext[ext])
+
+            # Se não bater por extensão esperada, usa o primeiro determinístico.
+            return str(sorted(matches, key=lambda p: p.name.lower())[0])
+
+        def guess_mime_type(file_path: str) -> str:
+            mime, _ = mimetypes.guess_type(file_path)
+            return mime or ""
+
+        def as_rel_path(file_path: str) -> str:
+            try:
+                return os.path.relpath(file_path, os.getcwd())
+            except Exception:
+                return file_path
 
         def as_clean_str_list(values):
             items = []
@@ -756,7 +838,12 @@ def export(
             mid = msg.get("key", {}).get("id") or msg.get("id")
             if mid:
                 print(f"[{i+1}/{len(msgs)}] Baixando imagem {mid}...")
-                media_info = fetch_media_base64(mid, convert_to_mp4=False)
+                media_info = fetch_media_base64(
+                    mid,
+                    convert_to_mp4=False,
+                    message_key=msg.get("key"),
+                    message_obj=msg,
+                )
                 if media_info and media_info.get("base64"):
                     try:
                         raw = base64.b64decode(media_info["base64"])
@@ -774,11 +861,32 @@ def export(
                     except Exception as e:
                         conteudo = caption or f"[Erro ao processar imagem: {str(e)}]"
                 else:
-                    reason = media_error_reason(media_info)
-                    if reason:
-                        conteudo = caption or f"[Falha ao baixar imagem: {reason}]"
+                    asset_path = find_asset_file_for_message(mid, "image")
+                    if asset_path:
+                        print(f"  > Usando fallback local: {as_rel_path(asset_path)}")
+                        try:
+                            desc = describe_image(asset_path)
+                            if caption:
+                                conteudo = (
+                                    f"{caption} | [Imagem Descrita (assets/{os.path.basename(asset_path)}): {desc}]"
+                                )
+                            else:
+                                conteudo = (
+                                    f"[Imagem Descrita (assets/{os.path.basename(asset_path)}): {desc}]"
+                                )
+                        except Exception as e:
+                            reason = media_error_reason(media_info)
+                            base_err = f"[Erro ao processar imagem local: {str(e)}]"
+                            if reason:
+                                conteudo = caption or f"{base_err} [Falha remota: {reason}]"
+                            else:
+                                conteudo = caption or base_err
                     else:
-                        conteudo = caption or "[Falha ao baixar imagem]"
+                        reason = media_error_reason(media_info)
+                        if reason:
+                            conteudo = caption or f"[Falha ao baixar imagem: {reason}]"
+                        else:
+                            conteudo = caption or "[Falha ao baixar imagem]"
             else:
                 conteudo = caption or "[Imagem sem ID]"
 
@@ -787,10 +895,12 @@ def export(
             mid = msg.get("key", {}).get("id") or msg.get("id")
             if mid:
                 print(f"[{i+1}/{len(msgs)}] Baixando áudio {mid}...")
-                media_info = fetch_media_base64(mid, convert_to_mp4=False) 
-                if not (media_info and media_info.get("base64")):
-                    # Fallback para instâncias onde o original não está disponível.
-                    media_info = fetch_media_base64(mid, convert_to_mp4=True)
+                media_info = fetch_media_base64(
+                    mid,
+                    convert_to_mp4=False,
+                    message_key=msg.get("key"),
+                    message_obj=msg,
+                )
 
                 if media_info and media_info.get("base64"):
                     try:
@@ -807,13 +917,136 @@ def export(
                     except Exception as e:
                         conteudo = f"[Erro ao processar áudio: {str(e)}]"
                 else:
-                    reason = media_error_reason(media_info)
-                    if reason:
-                        conteudo = f"[Falha ao baixar áudio: {reason}]"
+                    asset_path = find_asset_file_for_message(mid, "audio")
+                    if asset_path:
+                        print(f"  > Usando fallback local: {as_rel_path(asset_path)}")
+                        try:
+                            transc = transcribe_audio(asset_path)
+                            conteudo = (
+                                f"[Áudio Transcrito (assets/{os.path.basename(asset_path)}): {transc}]"
+                            )
+                        except Exception as e:
+                            reason = media_error_reason(media_info)
+                            base_err = f"[Erro ao processar áudio local: {str(e)}]"
+                            if reason:
+                                conteudo = f"{base_err} [Falha remota: {reason}]"
+                            else:
+                                conteudo = base_err
                     else:
-                        conteudo = "[Falha ao baixar áudio]"
+                        reason = media_error_reason(media_info)
+                        if reason:
+                            conteudo = f"[Falha ao baixar áudio: {reason}]"
+                        else:
+                            conteudo = "[Falha ao baixar áudio]"
             else:
                 conteudo = "[Áudio sem ID]"
+
+        # Document (PDF, DOC, etc)
+        elif msg_type in ("documentMessage", "document"):
+            m = msg.get("message", {})
+            doc_obj = m.get("documentMessage", {}) if isinstance(m, dict) else {}
+            caption = doc_obj.get("caption") if isinstance(doc_obj, dict) else None
+            file_name = (
+                (doc_obj.get("fileName") or doc_obj.get("title") or doc_obj.get("file") or "documento")
+                if isinstance(doc_obj, dict)
+                else "documento"
+            )
+            mime_type = (
+                (doc_obj.get("mimetype") or doc_obj.get("mimeType") or "")
+                if isinstance(doc_obj, dict)
+                else ""
+            )
+            mid = msg.get("key", {}).get("id") or msg.get("id")
+
+            meta_parts = [f"Documento: {file_name}"]
+            if mime_type:
+                meta_parts.append(f"mimetype:{mime_type}")
+            if mid:
+                meta_parts.append(f"id:{mid}")
+
+            if not mid:
+                doc_text = "[" + " | ".join(meta_parts + ["sem ID"]) + "]"
+                conteudo = f"{caption} | {doc_text}" if caption else doc_text
+            else:
+                print(f"[{i+1}/{len(msgs)}] Baixando documento {mid}...")
+                media_info = fetch_media_base64(
+                    mid,
+                    convert_to_mp4=False,
+                    message_key=msg.get("key"),
+                    message_obj=msg,
+                )
+
+                if media_info and media_info.get("base64"):
+                    temp_path = None
+                    try:
+                        raw = base64.b64decode(media_info["base64"])
+                        suffix = infer_document_suffix(file_name, mime_type)
+                        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                            tmp.write(raw)
+                            temp_path = tmp.name
+
+                        is_pdf = (
+                            str(file_name).lower().endswith(".pdf")
+                            or "pdf" in str(mime_type).lower()
+                            or suffix.lower() == ".pdf"
+                        )
+
+                        if is_pdf:
+                            print("  > Extraindo texto do PDF via Mistral OCR...")
+                            ocr_text = extract_pdf_text_with_mistral(
+                                temp_path,
+                                mime_type=mime_type or "application/pdf",
+                            )
+                            doc_text = "[" + " | ".join(meta_parts + [f"OCR: {ocr_text}"]) + "]"
+                        else:
+                            doc_text = "[" + " | ".join(meta_parts + ["OCR não aplicado (não é PDF)"]) + "]"
+
+                        conteudo = f"{caption} | {doc_text}" if caption else doc_text
+                    except Exception as e:
+                        doc_text = "[" + " | ".join(meta_parts + [f"Erro ao processar documento: {str(e)}"]) + "]"
+                        conteudo = f"{caption} | {doc_text}" if caption else doc_text
+                    finally:
+                        if temp_path and os.path.exists(temp_path):
+                            os.unlink(temp_path)
+                else:
+                    asset_path = find_asset_file_for_message(mid, "document")
+                    if asset_path:
+                        print(f"  > Usando fallback local: {as_rel_path(asset_path)}")
+                        try:
+                            asset_mime = guess_mime_type(asset_path) or mime_type
+                            is_pdf = (
+                                str(asset_path).lower().endswith(".pdf")
+                                or "pdf" in str(asset_mime).lower()
+                            )
+
+                            source_info = f"fonte:assets/{os.path.basename(asset_path)}"
+                            if is_pdf:
+                                print("  > Extraindo texto do PDF via Mistral OCR...")
+                                ocr_text = extract_pdf_text_with_mistral(
+                                    asset_path,
+                                    mime_type=asset_mime or "application/pdf",
+                                )
+                                doc_text = "[" + " | ".join(meta_parts + [source_info, f"OCR: {ocr_text}"]) + "]"
+                            else:
+                                doc_text = "[" + " | ".join(
+                                    meta_parts + [source_info, "OCR não aplicado (não é PDF)"]
+                                ) + "]"
+                        except Exception as e:
+                            reason = media_error_reason(media_info)
+                            base_err = f"Erro ao processar documento local: {str(e)}"
+                            if reason:
+                                doc_text = "[" + " | ".join(
+                                    meta_parts + [base_err, f"Falha remota: {reason}"]
+                                ) + "]"
+                            else:
+                                doc_text = "[" + " | ".join(meta_parts + [base_err]) + "]"
+                    else:
+                        reason = media_error_reason(media_info)
+                        if reason:
+                            doc_text = "[" + " | ".join(meta_parts + [f"Falha ao baixar documento: {reason}"]) + "]"
+                        else:
+                            doc_text = "[" + " | ".join(meta_parts + ["Falha ao baixar documento"]) + "]"
+                    conteudo = f"{caption} | {doc_text}" if caption else doc_text
 
         else:
             # Tenta pegar texto de qualquer jeito

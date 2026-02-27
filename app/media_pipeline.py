@@ -4,6 +4,16 @@ import json
 from typing import Optional
 
 try:
+    from mistralai import Mistral
+except ImportError:
+    Mistral = None
+
+try:
+    import datauri
+except ImportError:
+    datauri = None
+
+try:
     import mlx_whisper
 except ImportError:
     mlx_whisper = None
@@ -21,6 +31,9 @@ from app.constants import (
     LLM_MODEL_IMAGE,
     LLM_MODEL_TEXT,
     LLM_MAX_TOKENS_IMAGE_DESCRIPTION,
+    MISTRAL_API_KEY,
+    MISTRAL_OCR_MODEL,
+    MISTRAL_OCR_MAX_CHARS,
 )
 
 def transcribe_audio(file_path: str) -> str:
@@ -39,6 +52,106 @@ def transcribe_audio(file_path: str) -> str:
         return f"[Erro na transcrição: {str(e)}]"
 
 import sys
+
+def _obj_get(obj, key: str, default=None):
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+def _extract_mistral_ocr_text(response_obj) -> str:
+    parts = []
+    pages = _obj_get(response_obj, "pages", []) or []
+    if isinstance(pages, list):
+        for page in pages:
+            markdown = _obj_get(page, "markdown")
+            text = _obj_get(page, "text")
+            content = markdown or text
+            if content:
+                parts.append(str(content).strip())
+
+    if not parts:
+        fallback = _obj_get(response_obj, "text") or _obj_get(response_obj, "markdown")
+        if fallback:
+            parts.append(str(fallback).strip())
+
+    joined = "\n\n".join(p for p in parts if p).strip()
+    return joined
+
+def extract_pdf_text_with_mistral(file_path: str, mime_type: Optional[str] = None) -> str:
+    """
+    Executa OCR em PDF usando Mistral OCR.
+    Retorna texto extraído (potencialmente truncado) ou mensagem de erro legível.
+    """
+    if Mistral is None:
+        return "[Erro OCR: mistralai não instalado]"
+    if not MISTRAL_API_KEY:
+        return "[Erro OCR: MISTRAL_API_KEY não configurada]"
+    if not os.path.exists(file_path):
+        return "[Erro OCR: arquivo não encontrado]"
+
+    file_name = os.path.basename(file_path)
+    lower_name = file_name.lower()
+    mime = (mime_type or "").lower()
+    is_pdf = ("pdf" in mime) or lower_name.endswith(".pdf")
+    if not is_pdf:
+        return "[OCR não aplicado: documento não é PDF]"
+
+    try:
+        client = Mistral(api_key=MISTRAL_API_KEY)
+        with open(file_path, "rb") as f:
+            uploaded = client.files.upload(
+                file={
+                    "file_name": file_name,
+                    "content": f,
+                },
+                purpose="ocr",
+            )
+
+        upload_id = _obj_get(uploaded, "id")
+        if not upload_id:
+            return "[Erro OCR: upload sem id retornado]"
+
+        signed = client.files.get_signed_url(file_id=upload_id)
+        signed_url = _obj_get(signed, "url")
+
+        if (
+            not signed_url
+            and datauri is not None
+            and hasattr(datauri, "DataURI")
+            and hasattr(datauri.DataURI, "make")
+        ):
+            with open(file_path, "rb") as f:
+                b = f.read()
+            signed_url = datauri.DataURI.make(
+                mimetype=mime_type or "application/pdf",
+                charset=None,
+                base64=True,
+                data=b,
+            )
+
+        if not signed_url:
+            return "[Erro OCR: não foi possível obter URL do documento]"
+
+        ocr_response = client.ocr.process(
+            model=MISTRAL_OCR_MODEL,
+            document={
+                "type": "document_url",
+                "document_url": signed_url,
+            },
+            include_image_base64=False,
+        )
+
+        text = _extract_mistral_ocr_text(ocr_response)
+        if not text:
+            return "[OCR sem conteúdo legível]"
+
+        clean = " ".join(text.split())
+        max_chars = max(500, int(MISTRAL_OCR_MAX_CHARS or 6000))
+        if len(clean) > max_chars:
+            return clean[:max_chars].rstrip() + "..."
+        return clean
+    except Exception as e:
+        return f"[Erro OCR: {str(e)}]"
 
 def describe_image(image_path: str) -> str:
     """
