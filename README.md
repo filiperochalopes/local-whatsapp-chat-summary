@@ -66,8 +66,9 @@ Busca mensagens, transcreve áudios e descreve imagens.
 ```bash
 python -m app.main export
 # Ou com opções
-python -m app.main export --start 2025-01-01 --end 2025-01-07
+python -m app.main export --start 2025-01-01 --end 2025-01-07 --limit 1000
 ```
+`--limit` define o tamanho do lote por requisição na API (paginação), não um teto global.
 
 ### 2. Gerar Ata
 Lê o arquivo exportado e gera uma ata em Markdown.
@@ -84,4 +85,5 @@ python -m app.main summary
 ## Personalização
 
 - **Modelos**: Altere os modelos MLX no arquivo `.env` (WHISPER_MODEL, LLM_MODEL_TEXT, etc).
+- **Descrição de imagem truncada**: aumente `LLM_MAX_TOKENS_IMAGE_DESCRIPTION` no `.env`.
 - **Prompts**: Edite `app/prompts_ptbr.py` para ajustar o estilo dos resumos.

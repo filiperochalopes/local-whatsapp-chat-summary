@@ -2,6 +2,7 @@ import os
 import typer
 import base64
 import tempfile
+import json
 from typing import Optional
 from datetime import datetime
 
@@ -186,7 +187,7 @@ def set_time_command():
 def export(
     start: str = typer.Option(MESSAGES_START, help="Data de início (YYYY-MM-DD)"),
     end: str = typer.Option(MESSAGES_END, help="Data de fim (YYYY-MM-DD)"),
-    limit: int = typer.Option(2000, help="Limite de mensagens"),
+    limit: int = typer.Option(2000, help="Tamanho do lote por request (paginação)"),
     output: str = typer.Option(MESSAGES_FILE, help="Arquivo de saída")
 ):
     """
@@ -277,6 +278,8 @@ def export(
         return None
 
     linhas = []
+    poll_catalog = {}
+    poll_votes_by_sender = {}
     typer.echo(f"Processando {len(msgs)} mensagens...")
 
     for i, msg in enumerate(msgs):
@@ -355,6 +358,220 @@ def export(
                 ""
             )
 
+        def extract_reaction(m_obj):
+            """
+            Extrai emoji e metadados da reação em formatos comuns da Evolution/WhatsApp.
+            """
+            reaction_obj = {}
+            if isinstance(m_obj, dict) and isinstance(m_obj.get("reactionMessage"), dict):
+                reaction_obj = m_obj.get("reactionMessage", {})
+            elif isinstance(msg.get("reactionMessage"), dict):
+                reaction_obj = msg.get("reactionMessage", {})
+
+            emoji = (
+                reaction_obj.get("text")
+                or reaction_obj.get("emoji")
+                or reaction_obj.get("reaction")
+                or msg.get("reaction")
+            )
+
+            target_key = reaction_obj.get("key", {})
+            if not isinstance(target_key, dict):
+                target_key = {}
+
+            target_id = target_key.get("id") or reaction_obj.get("stanzaId")
+            target_participant = (
+                target_key.get("participant")
+                or target_key.get("participantAlt")
+                or target_key.get("remoteJid")
+            )
+            return emoji, target_id, target_participant
+
+        def media_error_reason(media_info):
+            if not isinstance(media_info, dict):
+                return None
+
+            parts = []
+            status = media_info.get("status_code")
+            if status:
+                parts.append(f"HTTP {status}")
+
+            for key in ("error", "message", "msg", "detail"):
+                value = media_info.get(key)
+                if value:
+                    parts.append(str(value))
+                    break
+
+            response = media_info.get("response")
+            if isinstance(response, dict):
+                for key in ("error", "message", "msg", "detail"):
+                    value = response.get(key)
+                    if value:
+                        parts.append(str(value))
+                        break
+
+            if not parts and isinstance(response, str) and response.strip():
+                parts.append(response.strip())
+
+            if not parts:
+                return None
+            return " | ".join(parts)
+
+        def infer_audio_suffix(media_info):
+            mimetype = ""
+            if isinstance(media_info, dict):
+                mimetype = str(media_info.get("mimetype") or "").lower()
+
+            if "mp4" in mimetype or "m4a" in mimetype:
+                return ".m4a"
+            if "mpeg" in mimetype or "mp3" in mimetype:
+                return ".mp3"
+            if "wav" in mimetype:
+                return ".wav"
+            if "ogg" in mimetype or "opus" in mimetype:
+                return ".ogg"
+            return ".ogg"
+
+        def as_clean_str_list(values):
+            items = []
+            seen = set()
+            for v in values or []:
+                if v is None:
+                    continue
+                s = str(v).strip()
+                if not s:
+                    continue
+                if s not in seen:
+                    seen.add(s)
+                    items.append(s)
+            return items
+
+        def flatten_candidate_strings(obj, max_items=8):
+            out = []
+
+            def _visit(x):
+                if len(out) >= max_items:
+                    return
+                if isinstance(x, str):
+                    s = x.strip()
+                    if s and s not in out:
+                        out.append(s)
+                    return
+                if isinstance(x, list):
+                    for it in x:
+                        _visit(it)
+                        if len(out) >= max_items:
+                            return
+                    return
+                if isinstance(x, dict):
+                    preferred_keys = (
+                        "selectedDisplayText",
+                        "optionName",
+                        "name",
+                        "text",
+                        "value",
+                        "option",
+                        "title",
+                        "label",
+                    )
+                    for key in preferred_keys:
+                        if key in x:
+                            _visit(x.get(key))
+                    nested_keys = (
+                        "selectedOptions",
+                        "selectedOption",
+                        "options",
+                        "values",
+                        "vote",
+                        "votes",
+                        "pollUpdates",
+                        "updates",
+                        "results",
+                        "answers",
+                    )
+                    for key in nested_keys:
+                        if key in x:
+                            _visit(x.get(key))
+
+            _visit(obj)
+            return out
+
+        def extract_poll_creation_payload(m_obj):
+            if isinstance(m_obj, dict):
+                for key in ("pollCreationMessageV3", "pollCreationMessageV2", "pollCreationMessage"):
+                    p = m_obj.get(key)
+                    if isinstance(p, dict):
+                        return p
+            for key in ("pollCreationMessageV3", "pollCreationMessageV2", "pollCreationMessage"):
+                p = msg.get(key)
+                if isinstance(p, dict):
+                    return p
+            return {}
+
+        def extract_poll_update_payload(m_obj):
+            if isinstance(m_obj, dict):
+                for key in ("pollUpdateMessage", "pollUpdate"):
+                    p = m_obj.get(key)
+                    if isinstance(p, dict):
+                        return p
+            for key in ("pollUpdateMessage", "pollUpdate"):
+                p = msg.get(key)
+                if isinstance(p, dict):
+                    return p
+            return {}
+
+        def extract_poll_options(creation_obj):
+            options = []
+
+            raw_options = (
+                creation_obj.get("options")
+                or creation_obj.get("values")
+                or creation_obj.get("optionList")
+                or creation_obj.get("selectableOptions")
+            )
+
+            if isinstance(raw_options, list):
+                for opt in raw_options:
+                    if isinstance(opt, str):
+                        options.append(opt)
+                    elif isinstance(opt, dict):
+                        option_name = (
+                            opt.get("optionName")
+                            or opt.get("name")
+                            or opt.get("text")
+                            or opt.get("value")
+                            or opt.get("option")
+                        )
+                        if option_name:
+                            options.append(option_name)
+
+            if not options:
+                options = flatten_candidate_strings(raw_options, max_items=12)
+
+            return as_clean_str_list(options)
+
+        def extract_poll_selected_options(update_obj):
+            candidates = []
+            direct_keys = (
+                "selectedOptions",
+                "selectedOption",
+                "selectedDisplayText",
+                "options",
+                "values",
+                "vote",
+                "votes",
+                "results",
+                "updates",
+            )
+            for key in direct_keys:
+                if key in update_obj:
+                    candidates.extend(flatten_candidate_strings(update_obj.get(key), max_items=12))
+
+            if not candidates:
+                candidates = flatten_candidate_strings(update_obj, max_items=12)
+
+            return as_clean_str_list(candidates)
+
         # Text & Links
         if msg_type in ("conversation", "extendedTextMessage", "text", "chat"):
             # Tenta pegar de vários lugares
@@ -378,6 +595,117 @@ def export(
                 
                 if parts:
                     conteudo = " | ".join(parts)
+
+        # Reações (emoji em mensagem específica)
+        elif msg_type in ("reactionMessage", "reaction"):
+            m = msg.get("message", {})
+            emoji, target_id, target_participant = extract_reaction(m)
+
+            if emoji:
+                parts = [f"Reação: {emoji}"]
+            else:
+                parts = ["Reação removida"]
+
+            if target_id:
+                parts.append(f"msg:{target_id}")
+            if target_participant:
+                parts.append(f"em:{target_participant}")
+
+            conteudo = f"[{' | '.join(parts)}]"
+
+        # Enquete (criação)
+        elif msg_type in ("pollCreationMessageV3", "pollCreationMessageV2", "pollCreationMessage"):
+            m = msg.get("message", {})
+            poll_obj = extract_poll_creation_payload(m)
+
+            poll_title = (
+                poll_obj.get("name")
+                or poll_obj.get("title")
+                or poll_obj.get("question")
+                or "Enquete sem título"
+            )
+            selectable_count = poll_obj.get("selectableCount") or poll_obj.get("maxChoices")
+            poll_options = extract_poll_options(poll_obj)
+
+            poll_id = msg.get("key", {}).get("id") or msg.get("id")
+            if poll_id:
+                poll_catalog[poll_id] = {
+                    "title": poll_title,
+                    "counts": {opt: 0 for opt in poll_options},
+                }
+                if poll_id not in poll_votes_by_sender:
+                    poll_votes_by_sender[poll_id] = {}
+
+            parts = [f"Enquete criada: {poll_title}"]
+            if selectable_count:
+                parts.append(f"máximo escolhas: {selectable_count}")
+            if poll_options:
+                parts.append(f"opções: {', '.join(poll_options)}")
+            if poll_id:
+                parts.append(f"id:{poll_id}")
+            conteudo = f"[{' | '.join(parts)}]"
+
+        # Enquete (atualização/voto)
+        elif msg_type in ("pollUpdateMessage", "pollUpdate"):
+            m = msg.get("message", {})
+            update_obj = extract_poll_update_payload(m)
+
+            poll_key = update_obj.get("pollCreationMessageKey", {})
+            if not isinstance(poll_key, dict):
+                poll_key = {}
+
+            poll_id = (
+                poll_key.get("id")
+                or update_obj.get("pollMessageId")
+                or update_obj.get("stanzaId")
+            )
+
+            selected_options = extract_poll_selected_options(update_obj)
+            poll_title = (
+                poll_catalog.get(poll_id, {}).get("title")
+                if poll_id else None
+            ) or "enquete"
+
+            # Mantém placar por remetente para ficar legível ao longo do export.
+            scoreboard = None
+            if poll_id and selected_options:
+                catalog = poll_catalog.setdefault(
+                    poll_id,
+                    {"title": poll_title, "counts": {}},
+                )
+                votes_for_poll = poll_votes_by_sender.setdefault(poll_id, {})
+                prev_options = votes_for_poll.get(sender_id, [])
+
+                for opt in prev_options:
+                    if opt in catalog["counts"]:
+                        catalog["counts"][opt] = max(0, catalog["counts"][opt] - 1)
+
+                for opt in selected_options:
+                    catalog["counts"][opt] = catalog["counts"].get(opt, 0) + 1
+
+                votes_for_poll[sender_id] = selected_options
+                non_zero_counts = [
+                    f"{opt}={count}" for opt, count in catalog["counts"].items() if count > 0
+                ]
+                if non_zero_counts:
+                    scoreboard = ", ".join(non_zero_counts)
+
+            parts = [f"Atualização de enquete: {poll_title}"]
+            if selected_options:
+                parts.append(f"voto: {', '.join(selected_options)}")
+            else:
+                parts.append("voto registrado (opções indisponíveis no payload)")
+            if scoreboard:
+                parts.append(f"placar parcial: {scoreboard}")
+            if poll_id:
+                parts.append(f"id:{poll_id}")
+
+            if not selected_options:
+                raw_preview = json.dumps(update_obj, ensure_ascii=False, default=str)[:220]
+                if raw_preview:
+                    parts.append(f"payload:{raw_preview}")
+
+            conteudo = f"[{' | '.join(parts)}]"
 
         # Protocol Messages (History Sync, Revoke, etc)
         elif msg_type == "protocolMessage":
@@ -444,9 +772,13 @@ def export(
                             conteudo = f"[Imagem Descrita: {desc}]"
                         os.unlink(temp_path)
                     except Exception as e:
-                        conteudo = caption or "[Erro ao processar imagem]" # Detalhe no terminal via stderr
+                        conteudo = caption or f"[Erro ao processar imagem: {str(e)}]"
                 else:
-                    conteudo = caption or "[Falha ao baixar imagem]"
+                    reason = media_error_reason(media_info)
+                    if reason:
+                        conteudo = caption or f"[Falha ao baixar imagem: {reason}]"
+                    else:
+                        conteudo = caption or "[Falha ao baixar imagem]"
             else:
                 conteudo = caption or "[Imagem sem ID]"
 
@@ -455,14 +787,16 @@ def export(
             mid = msg.get("key", {}).get("id") or msg.get("id")
             if mid:
                 print(f"[{i+1}/{len(msgs)}] Baixando áudio {mid}...")
-                # convertToMp4=True as vezes ajuda compatibility, mas whisper le wav/ogg/mp3.
-                # Evolution retorna base64 do original (ogg/mp3).
                 media_info = fetch_media_base64(mid, convert_to_mp4=False) 
+                if not (media_info and media_info.get("base64")):
+                    # Fallback para instâncias onde o original não está disponível.
+                    media_info = fetch_media_base64(mid, convert_to_mp4=True)
+
                 if media_info and media_info.get("base64"):
                     try:
                         raw = base64.b64decode(media_info["base64"])
-                        # Salva como ogg (comum no whatsapp)
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=".ogg") as tmp:
+                        suffix = infer_audio_suffix(media_info)
+                        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                             tmp.write(raw)
                             temp_path = tmp.name
                         
@@ -471,9 +805,13 @@ def export(
                         conteudo = f"[Áudio Transcrito: {transc}]"
                         os.unlink(temp_path)
                     except Exception as e:
-                        conteudo = f"[Erro ao processar áudio]"
+                        conteudo = f"[Erro ao processar áudio: {str(e)}]"
                 else:
-                    conteudo = "[Falha ao baixar áudio]"
+                    reason = media_error_reason(media_info)
+                    if reason:
+                        conteudo = f"[Falha ao baixar áudio: {reason}]"
+                    else:
+                        conteudo = "[Falha ao baixar áudio]"
             else:
                 conteudo = "[Áudio sem ID]"
 

@@ -16,7 +16,12 @@ except ImportError:
     generate = None
     make_sampler = None
 
-from app.constants import WHISPER_MODEL, LLM_MODEL_IMAGE, LLM_MODEL_TEXT
+from app.constants import (
+    WHISPER_MODEL,
+    LLM_MODEL_IMAGE,
+    LLM_MODEL_TEXT,
+    LLM_MAX_TOKENS_IMAGE_DESCRIPTION,
+)
 
 def transcribe_audio(file_path: str) -> str:
     """
@@ -46,7 +51,7 @@ def describe_image(image_path: str) -> str:
     cmd = [
         sys.executable, "-m", "mlx_vlm", "generate",
         "--model", LLM_MODEL_IMAGE,
-        "--max-tokens", "200",
+        "--max-tokens", str(LLM_MAX_TOKENS_IMAGE_DESCRIPTION),
         "--temperature", "0.0",
         "--prompt", prompt,
         "--image", image_path

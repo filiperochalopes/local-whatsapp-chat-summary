@@ -28,6 +28,7 @@ LLM_PROVIDER = os.getenv("LLM_PROVIDER", "mlx")
 LLM_MODEL_IMAGE = os.getenv("LLM_MODEL_IMAGE", "mlx-community/Qwen3-VL-8B-Instruct-4bit")
 LLM_MODEL_TEXT = os.getenv("LLM_MODEL_TEXT", "mlx-community/Qwen2.5-14B-Instruct-4bit")
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "mlx-community/whisper-large-v3-mlx")
+LLM_MAX_TOKENS_IMAGE_DESCRIPTION = _int_env("LLM_MAX_TOKENS_IMAGE_DESCRIPTION", 800)
 LLM_MAX_TOKENS_MINUTES = _int_env("LLM_MAX_TOKENS_MINUTES", 4096)
 LLM_MAX_TOKENS_SUMMARY = _int_env("LLM_MAX_TOKENS_SUMMARY", 512)
 
